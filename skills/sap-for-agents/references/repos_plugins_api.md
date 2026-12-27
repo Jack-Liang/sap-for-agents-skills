@@ -1,25 +1,27 @@
-# repos_plugins_api.md — abapGit 仓库面与插件生态（v0.26，上游 §16）
+# repos_plugins_api.md — abapGit 仓库面与插件生态（v0.26 → v1.0，上游 §16）
 
-两层东西，共用同一个 SAP 侧跑腿件：
+三层东西：
 
-- **abapGit 仓库面**（`/api/repos/**`）——把 SAP 包接到 git 仓库：注册 / 列表 / 状态矩阵 / pull / push / 注销。
-- **插件面**（`/api/plugins/**`）——内置富插件 `abapgit` 的清单与桥安装/卸载，以及**瘦插件**（`plugins/<name>/` 纯数据包）的安装、调用、读文档。
+- **abapGit 仓库面**（`/api/repos/**`）——把 SAP 包接到 git 仓库：注册 / 列表 / 状态矩阵 / pull / push / 注销（**桥通道**，§1）；v1 另加一组**免桥 ADT 面**（§1b）：注册前预检 / pull 仿真 / staging 清单 / 切分支。
+- **插件面**（/api/plugins/**）——内置富插件 `abapgit` 的清单与桥安装/卸载，以及**瘦插件**（`plugins/<name>/` 纯数据包）的安装、调用、读文档。
 
-两者都经 **SAP 侧持久桥**：本地包 `$SFA_BRIDGE` + RFC FM `Z_SFA_BRIDGE`（类 `ZCL_SFA_ABAPGIT_BRIDGE`），一次请求一次普通 RFC——不建临时对象、不开额外 ADT 会话。v0.26 的 classrun 临时类方案已整体退役（DEVELOPER 会话撞顶根因）。
+桥通道两者都经 **SAP 侧持久桥**：本地包 `$SFA_BRIDGE` + RFC FM `Z_SFA_BRIDGE`（类 `ZCL_SFA_ABAPGIT_BRIDGE`），一次请求一次普通 RFC——不建临时对象、不开额外 ADT 会话。v0.26 的 classrun 临时类方案已整体退役（DEVELOPER 会话撞顶根因）。免桥 ADT 面则直接打 abapGit 自带的 `/sap/bc/adt/abapgit/**` ICF 服务，零桥安装。
 
 多系统作用域 `/api/s/{system}/repos/**`、`/api/s/{system}/plugins/**` 全部生效。
 
-## 0. 前置：桥装没装
+## 0. 前置：桥装没装 / abapGit 在不在
 
 ```bash
 curl http://127.0.0.1:3000/api/systems
 # → systems[].abapgit / abapgit_version / bridge（null = 尚未探测）
+#   systems[].adt_capabilities.abapgit → 免桥 ADT 面的探测键（false = 该系统 ADT 没暴露 abapgit 集合）
 ```
 
 - 读端点（list / status）在桥未装时答 `503 BRIDGE_NOT_INSTALLED`——**装桥是写操作**，只读系统不能自装。
 - 写端点（add / pull / push / delete）首次调用会 `ensure_installed` 自动装/升级桥；只读系统 `403 READ_ONLY`。
 - 显式兜底安装：`POST /api/plugins/abapgit/install`（幂等，版本落后即原地升级，走 admin 写门 + 需 ADT 启用）。
 - 桥版本落后：下次写操作自动升级；升级失败 `503 BRIDGE_VERSION_STALE`（附安装提示）。
+- 免桥 ADT 面（§1b）**不需要桥**：abapGit 装好 + SICF 激活即用；缺集合 → 能力门 `503 ADT_CAPABILITY_MISSING`。
 
 ## 1. 仓库六端点
 
@@ -106,6 +108,53 @@ curl -X DELETE 'http://127.0.0.1:3000/api/repos/$MYREPO'
 - **DELETE 只注销**：删的是 repo / repo_cs / repo_data 三表行 + 收藏，对象留在包里，`objects_in_package` 显形。要清空自己删对象（abapGit GUI 的 purge 语义网关刻意不暴露）。
 - **云 flavor**：repo 注册到 `$` 本地包；`abap_lang_vers:"cloudDevelopment"`（pull 侧是 `lang_version`）。
 - **read_only 分级**：GET 面放行（桥未装则 503），写面全 403。`SAP_MODE=runtime` 整面不挂载。`SAP_ABAPGIT_PLUGIN=off` → 整面 `503 PLUGIN_DISABLED`（导出/导入的 `engine=abapgit` 不受影响——那是网关能力，不是插件面）。
+
+## 1b. 免桥 ADT 面（v1.0.0，能力门 `abapgit`）
+
+abapGit 安装后自带的 ADT ICF 服务——**零桥安装、无桥版本管理**。核心六端点（注册 / 状态 / pull / push / 注销）仍走桥通道；这一面补的是注册前预检与 push 前审查。
+
+```bash
+# ① 注册前预检：公开/私有 + 分支列表（凭据在 XML body；password 支持 ${VAR} 环境引用）
+curl -X POST http://127.0.0.1:3000/api/repos/external-info -H "Content-Type: application/json" \
+  -d '{"url":"https://github.com/me/repo.git","auth":{"user":"me","password":"${SFA_GIT_PW}"}}'
+# → {"url":"…","access_mode":"PRIVATE","branch_count":3,
+#    "branches":[{"name":"main","sha1":"…","is_head":true}, …],
+#    "hint":"注册走 POST /api/repos {url, package, branch?}；私有仓库需 auth 块"}
+
+# ② pull 仿真（GUI check 按钮）——零写入
+curl -X POST 'http://127.0.0.1:3000/api/repos/$MYREPO/check' -H "Content-Type: application/json" \
+  -d '{"auth":{"user":"me","password":"${SFA_GIT_PW}"}}'
+# → {"package":"$MYREPO","report":"<将创建/更新/删除的对象与警告，原文>",
+#    "note":"pull 仿真零写入——真正的 pull 走 POST /api/repos/{package}/pull（桥通道）"}
+
+# ③ staging 三清单——push 前先看将推什么（GET 无法安全带凭据：查询串 auth 被网关有意忽略）
+curl 'http://127.0.0.1:3000/api/repos/$MYREPO/stage'
+# → {"package":"$MYREPO","staged":[…],"unstaged":[…],"ignored":[…],
+#    "note":"push 前先看这里——本地改了什么（unstaged）、已暂存什么（staged）"}
+
+# ④ 切分支（?create=true 远端不存在则新建）
+curl -X POST 'http://127.0.0.1:3000/api/repos/$MYREPO/branch' -H "Content-Type: application/json" \
+  -d '{"branch":"feature/x","create":true,"auth":{"user":"me","password":"${SFA_GIT_PW}"}}'
+# → {"package":"$MYREPO","branch":"feature/x","created":true,"result":"<原文>",
+#    "note":"切换后 pull 会拉新分支内容（POST /api/repos/{package}/pull）；?create=true 时远端不存在则新建"}
+
+# ⑤ 寻址依据：该仓库在 ADT 面的 key / links（check / stage / push 的 href）
+curl 'http://127.0.0.1:3000/api/repos/$MYREPO/adt-info'
+# → {"package":"$MYREPO","key":"…","url":"…","branch":"main","links":{…},"note":"…"}
+```
+
+| 端点 | 方法 | 读/写 | 要点 |
+|---|---|---|---|
+| `/api/repos/external-info` | POST | 读语义 | 空 URL → `400 REPO_URL_INVALID`；`${VAR}` 展开失败按空处理（上游按私有仓库 401 呈现）。⚠️ 只读部署上仍 `403 READ_ONLY`（见下） |
+| `/api/repos/{package}/check` | POST | 读语义（零写入仿真） | 包无 repo → `404 REPO_NOT_FOUND`；ADT 面缺 check link → `REPO_CHECK_LINK_MISSING`。⚠️ 只读部署上仍 `403 READ_ONLY`（见下） |
+| `/api/repos/{package}/stage` | GET | 读 | 私有仓库可能因无凭据失败——用桥通道 `GET /api/repos/{package}?refresh=true` 的状态矩阵替代 |
+| `/api/repos/{package}/branch` | POST | **写**（read_only 拦） | 空分支名 → `400 REPO_BRANCH_INVALID` |
+| `/api/repos/{package}/adt-info` | GET | 读 | 供后续 ADT 面 push 寻址；现阶段 push 仍走桥通道 |
+
+- **check 是仿真不是防护**：`409 PUSH_CONFLICT` 那套「pull first」的内容级冲突防护仍由桥通道的 status（`rstate`）承担——push 前照样看桥通道状态。
+- 包 → repo key 映射读自 ADT 面的仓库清单；网关按 devclass 解析，找不到 `404 REPO_NOT_FOUND`。
+- 能力门 `abapgit`：A4H 实证无此集合 → `503 ADT_CAPABILITY_MISSING`，属预期降级。
+- ⚠️ **只读分级按代码不按注释**：只读守卫对 `/api/repos/**` 非 GET 一律拦，所以 `SAP_READ_ONLY=1` 下 `external-info` / `check` 虽是读语义也会 `403 READ_ONLY`——只读系统上这一面只剩 `stage` / `adt-info` 两个 GET 可用；要看分支清单 / 仿真结果，去可写系统或桥通道状态。
 
 ## 2. 插件面
 
@@ -195,3 +244,4 @@ curl -X DELETE 'http://127.0.0.1:3000/api/plugins/demo-echo?purge_bridge=true'
 
 - `abapGit` 桥同时服务 `engine=abapgit` 的单对象/包级导出导入（见 `objects_api.md` §9）——所以 `SAP_ABAPGIT_PLUGIN=off` 关掉的是**插件面**，不影响那些端点。
 - `/api/repos/{pkg}/pull` 与 `POST /api/import/object/{devclass}?engine=abapgit&mode=pull` 是**同一桥 op 的两个入口**（薄别名，契约一致）。
+- v1 起 abapGit 相关面是**双引擎**：桥通道（§1 六端点 + `engine=abapgit` 导出导入）与免桥 ADT 面（§1b）。前者依赖桥版本，后者依赖系统 ADT 暴露了哪些 abapgit 集合（`/api/caps`）；两面尚未统一，push / pull 短期内仍只有桥通道一个入口。

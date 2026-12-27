@@ -1,8 +1,8 @@
-# gateway_api.md — 函数与数据面（v0.24）
+# gateway_api.md — 函数与数据面（v0.24 → v1.0）
 
 基址 `http://127.0.0.1:3000`；任何 `/api/*` 端点都有作用域形态 `/api/s/{system}/...`。
 错误统一为 `{"error":{"code":<HTTP 码>,"key":"<机器码>","message":"...","hint":"..."}}`（`hint` 可能缺省）。
-启用鉴权时每个 `/api/*` 调用加 `-H "Authorization: Bearer <token>"`。
+启用鉴权时每个 `/api/*` 调用加 `-H "Authorization: Bearer <token>"`——v1 起这把 token 可能是 `SAP_API_KEY`，也可能是 `sap_users.toml` 里的命名令牌（角色 / 系统范围见 `config_api.md` §9）。v1 新增错误 key 汇总见 §13。
 
 ---
 
@@ -68,7 +68,9 @@ curl http://127.0.0.1:3000/api/functions/BAPI_USER_GETLIST
 每参数：`name`（传入即用这个大写名）、`type`、`direction`（IMPORT/EXPORT/TABLES）、`length`、`optional`、`description`、`fields`（结构/表的嵌套字段）。
 接口**实时读服务器**（`FUNCTION_IMPORT_INTERFACE`，响应 `interface_via:"fii"`）；SDK 尚不认识的新增参数显示 `type:"ELEMENT"`，引用对象写进 `description`（如 `TYPE BAPIEXTUIDGET`），重启网关后自然出现精确类型。
 
-命名空间函数（含 `/`）：`/api/functions//SDF/EWA_GET_ABAP_DUMPS` 与 `%2FSDF%2F...` 均可；JSON 里 `func_name` 原样传。
+命名空间函数（含 `/`）：`/api/functions//SDF/EWA_GET_ABAP_DUMPS` 与 `%2FSDF%2F...` 均可；JSON 里 `func_name` 原样传。v1 起函数名长度规则命名空间感知（`/NS/NAME` 总长 42、名段仍 ≤30）——此前长命名空间函数一律 400。
+
+函数被谁调用：`GET /api/functions/{name}/where-used`——看响应 `channel`（`cross_osql` 才可信，`rfc_environment` 多数系统恒空），详见 `agentops_api.md` §⑦。
 
 ## 3. 查函数文档
 
@@ -124,6 +126,8 @@ curl -X POST http://127.0.0.1:3000/api/rfc -H "Content-Type: application/json" -
 响应：`scalars` / `tables` / `structs` / `return_table` / `unknown_fields[]`（v0.24：契约外顶层键只警告不拒绝，拼写错误不再静默失效）。
 
 > 表/结构输出默认按字符串读；要数值语义就给字段加 `"auto":true`。
+>
+> v1 边界：`table_inputs` 单表 >100 000 行 → `400 TABLE_ROWS_EXCEEDED`（分批）；超时 504 现在带 key `SAP_TIMEOUT`（可按键分支，别匹配文案）。
 
 类型化端点（免填 `func_name`）：`POST /api/functions/{name}/invoke`，请求体与 `/api/rfc` 同契约，函数名以路径为准（body 里的 `func_name` 被覆盖）。
 
@@ -182,6 +186,8 @@ curl -X POST http://127.0.0.1:3000/api/table/osql -H "Content-Type: application/
 
 只接受 `SELECT` / `WITH`；`rows` 默认 100（上限 5000）；可选 `aging`（HANA data aging，默认 true）、`timeout_secs`。写操作走 BAPI/RFC 或对象端点。
 
+**策略护栏（v1）**：部署方给该系统配了 `[systems.x.policy]` 时，读表全部过门——`denied_tables` / `allowed_tables` 命中 → `403 POLICY_DENIED [gate=denied_tables]`（osql 的每个 FROM / JOIN 目标都查）；`allow_free_sql` 默认 false，**只要 policy 块存在而没显式开它，osql 整体被拒** `[gate=allow_free_sql]`。看到 `POLICY_DENIED` 是部署方有意为之，别换表名绕，改用被允许的表或告知用户。
+
 ---
 
 ## 10. OpenAPI 契约
@@ -195,27 +201,30 @@ curl http://127.0.0.1:3000/docs                                  # Redoc 交互�
 ## 11. 探针与自描述
 
 ```bash
-curl http://127.0.0.1:3000/health    # 不碰 SAP，秒回 {"status":"ok","version":"0.24.0"}
+curl http://127.0.0.1:3000/health    # 不碰 SAP，秒回 {"status":"ok","version":"1.0.0"}
 curl http://127.0.0.1:3000/ready     # 借池跑 RFC_PING（5s）；失败/超时 503
 curl http://127.0.0.1:3000/metrics   # Prometheus（池 idle/total/max、调用计数/耗时、重试计数）
 curl http://127.0.0.1:3000/api/version
+curl http://127.0.0.1:3000/api/caps  # v1：默认系统的 14 项 ADT 能力表（quality_api.md §0）
 ```
 
 `/api/version` 关键字段：
 
 ```json
-{"name":"sap-for-agents","version":"0.24.0","commit":"f447161",
+{"name":"sap-for-agents","version":"1.0.0","commit":"…",
  "capabilities":{"mode":"full","auth":false,"read_only":false,"adt":true,
-                 "debug":true,"registry":true,"setup":true,"rate_limit_rps":null},
- "latest":{"version":"0.24.0","url":"...","update_available":false},
+                 "debug":true,"registry":true,"setup":true,"abapgit_repo":false,
+                 "rate_limit_rps":null},
+ "latest":{"version":"1.0.0","url":"...","update_available":false},
  "sap":{"sysid":"A4H","release":"816","host":"...","os":"Linux","client":"001"},
  "systems":{"a4h":{"default":true,"read_only":false,"adt":true,"quarantined":false,"sysid":"A4H"}}}
 ```
 
+- `capabilities.auth`（v1 语义修正）：true = 设了 `SAP_API_KEY` **或** 令牌表非空——此前只看前者，令牌部署下误报 `auth:false`。`abapgit_repo`（v0.27）：默认系统桥探测缓存。
 - SAP 不可达时 `sap` 为 `null` + `sap_error`，端点仍 200（失败结果 60s 负缓存，别高频重试）。
 - `sap.release` 是 Basis 版本，不区分 ECC / S/4；判定 S/4 查 `CVERS` 有无 `S4CORE`（`POST /api/table/read`）。
 - `mode:"runtime"` = 消费方运行档（仅注册表读 + `/api/invokes`，其余 `/api/*` 返回 `403 RUNTIME_MODE`）。
-- `/api/systems` 的系统卡片（v0.26 起）另带三项 abapGit 相关字段：`abapgit`（库已装与否，`null` = 尚未探测，首次导出时探）、`abapgit_version`、`bridge`（SAP 侧桥 `Z_SFA_BRIDGE` 版本，落后会在下次写操作自动升级；升级失败 → `503 BRIDGE_VERSION_STALE`）。详见 `repos_plugins_api.md`。
+- `/api/systems` 的系统卡片（v0.26 起）带 abapGit 三字段：`abapgit`（库已装与否，`null` = 尚未探测）、`abapgit_version`、`bridge`（SAP 侧桥 `Z_SFA_BRIDGE` 版本，落后会在下次写操作自动升级；升级失败 → `503 BRIDGE_VERSION_STALE`）；v0.28 加 `auth_failed`（RFC 连续登录失败后探测转金丝雀）；v1 加 `adt_capabilities` + `platform`。详见 `repos_plugins_api.md` 与 `config_api.md` §7。
 
 ## 12. 多系统速记
 
@@ -225,4 +234,24 @@ curl http://127.0.0.1:3000/api/s/a4h/dumps/grouped
 curl http://127.0.0.1:3000/api/s/prd/ready
 ```
 
-未知系统 → `404 SYSTEM_UNKNOWN`（附有效清单）。跨系统对比：同一读取端点换作用域各调一次再 diff。详见 `config_api.md`。
+未知系统 → `404 SYSTEM_UNKNOWN`（附有效清单）。跨系统对比：同一读取端点换作用域各调一次再 diff，或一步 `GET /api/compare/source?object=class/ZCL_X&systems=a,b`。令牌带 `systems` 白名单时越界 → `403 TOKEN_SYSTEM_FORBIDDEN`。详见 `config_api.md`。
+
+## 13. v1 错误 key 速查
+
+| key | HTTP | 含义 / 下一步 |
+|---|---|---|
+| `ADT_CAPABILITY_MISSING` | 503 | 目标系统 discovery 缺对应集合（能力门）。**不是故障**，别重试——`GET /api/caps` 看缺哪项，改用基础端点或告知用户 |
+| `POLICY_DENIED` | 403 | 命中部署方策略护栏，message 末尾 `[gate=…]` 点名哪条。别绕，改请求或找部署方 |
+| `PERMISSION_DENIED` | 403 | 令牌角色不够（配置面要 admin，写要 write）。换令牌或只做读 |
+| `TOKEN_SYSTEM_FORBIDDEN` | 403 | 令牌的 `systems` 白名单不含目标系统 |
+| `CREATE_DESC_REQUIRED` / `CREATE_DESC_NAME_ONLY` | 400 | 描述门禁：补业务含义的 `description`（`objects_api.md` §1） |
+| `DDL_LABEL_REQUIRED` | 400 | DDL 头部补 `@EndUserText.label` |
+| `METHOD_DOC_REQUIRED` | 400 | public 方法声明上方补 ABAP Doc 短文本（响应列方法名） |
+| `DESCRIPTION_UPDATE_UNSUPPORTED` | 400 | 非 func 对象不能后补 `description`——配合 `create:true` 或改用方法级 PUT |
+| `SAP_TIMEOUT` | 504 | 单次 SAP 调用超时（默认 60s）；与 `503 POOL_EXHAUSTED` 区分——后者等空闲连接 |
+| `BLOCKING_TASK_FAILED` | 500 | 阻塞线程池任务异常；读 message |
+| `TABLE_ROWS_EXCEEDED` | 400 | `/api/rfc` 单个 `table_inputs` >100 000 行，分批 |
+| `INTERNAL` | 5xx | 未分类错误的兜底 key（此前为空串）——保留 message，可能是网关 bug |
+| `AUDIT_NOT_ENABLED` | 503 | `SAP_AUDIT_FILE` 未设，`/api/audit` 不可用 |
+
+三个描述门禁错误都附自愈 `hint`；其余按 `hint`（如有）或本表处置。

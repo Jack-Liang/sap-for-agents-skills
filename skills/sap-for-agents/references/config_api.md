@@ -1,4 +1,6 @@
-# config_api.md — 配置、鉴权与多系统（v0.17 → v0.26）
+# config_api.md — 配置、鉴权与多系统（v0.17 → v1.0）
+
+v1 在「单系统 + 单把 API key」之上加了三件部署侧能力：**命名令牌**（§9）、**per-system 策略护栏**（§10）、**审计日志**（§11）。Agent 侧要会的不是配它们，而是读懂它们造成的 401/403/503。
 
 ## 0. 首次启动引导
 
@@ -66,7 +68,7 @@ curl -X PUT http://127.0.0.1:3000/api/settings -H "Content-Type: application/jso
 
 ## 3. 写入门（admin gate）
 
-配置类写入（`/api/setup/**`、`/api/settings`、`/api/admin/*`）共用一道门：**未鉴权部署仅本机回环可写**（Host 头也须回环——防 DNS rebinding），否则 `403 SETUP_LOCKED`；远程写入请设 `SAP_API_KEY` 走 Bearer。`SAP_SETUP=force` 可显式放开。
+配置类写入（`/api/setup/**`、`/api/settings`、`/api/admin/*`、`/api/users`）共用一道门：**未鉴权部署仅本机回环可写**（Host 头也须回环——防 DNS rebinding），否则 `403 SETUP_LOCKED`；远程写入请设 `SAP_API_KEY` 走 Bearer。`SAP_SETUP=force` 可显式放开。v1 起**配置面是 admin 专属**：write / read 角色的令牌打这里一律 `403 PERMISSION_DENIED`（message 写「令牌角色 X 不足以执行此操作（需要 admin）」）。
 
 ## 4. SAP 侧登录方式（v0.21，破坏性变更）
 
@@ -179,7 +181,7 @@ grant = "authorization_code"
 ## 7. 多系统
 
 - 不写前缀 = **默认系统**；作用域形态 `/api/s/{system}/...`（`/ready` 特判映射到 `/api/s/{system}/ready`）。
-- 会话第一步 `GET /api/systems`：`name` / `default` / `read_only` / `adt` / `sysid` / `quarantined` / `needs_reauth` / `connected` / `connect_error`（60s 周期探测）。
+- 会话第一步 `GET /api/systems`：`name` / `default` / `read_only` / `auth` / `adt` / `sysid` / `quarantined` / `needs_reauth` / `auth_failed`（v0.28：RFC 连续登录失败后探测转金丝雀，防把账号锁死）/ `connected` / `connect_error`（60s 周期探测）/ `abapgit` / `abapgit_version` / `bridge`，v1 另带 **`adt_capabilities`**（14 项命名能力表，见 `quality_api.md` §0）与 **`platform`**（`cloud` | `onprem`）——`null` = 尚未探测，后台补探后下轮刷新即有。一次调用就能决定本会话能用哪些 v1 端点。
 - `needs_reauth:true`（v0.25）= 该 ADT-only OAuth 系统的 refresh token 已被 XSUAA 拒收，周期探测转**静默**（不再刷失败日志），业务调用照常报错；恢复方式是重新授权 `POST /api/setup/system/{name}/authorize`——回调成功即自动复位该标记。
 - **SAP 连不上网关照样启动**（v0.19 全惰性连接）：`connected:false` + `connect_error`，`/ready` 503（供 LB 摘流），不可达系统的业务调用 → `503 SYSTEM_UNREACHABLE`。恢复全自动；只有配置形状错误（toml 语法、缺默认系统）会中止启动。
 - **探针退避**（v0.25）：连续失败超过 3 次（即第 4 次起）按指数退避重探——每多失败一次 ×2，封顶 ×10（60s 间隔下最长约 10 分钟一轮），长宕系统不再每分钟刷一整块 RFC 错误日志；业务调用不受影响（一律按需建连）。`POST /api/admin/reload` 会立即探测并复位退避。
@@ -197,3 +199,61 @@ curl -X POST http://127.0.0.1:3000/api/admin/restart      # 202；SAP_DRAIN_SECS
 - **必须有 supervisor**（`start.sh` 守护循环 / launchd KeepAlive / systemd Restart=always / docker `--restart`）才会自己回来；裸 `exec` 启动的进程退出后不会回来。
 - `SIGTERM`/`SIGINT` 走同一排空路径，普通 `kill` 不会甩 `ECONNREFUSED`。
 - `reload` 不重启进程、不重读 `.env` / `sap_systems.toml`；改这两者用 `restart`。
+
+## 9. 命名令牌与角色（v1.0.0）
+
+一把 `SAP_API_KEY` 之外，部署方可发**多把命名令牌**，每把带角色、系统白名单、有效期。文件 `sap_users.toml`（`SAP_USERS_FILE`，存在即加载）：
+
+```toml
+[[tokens]]
+name    = "ci-bot"
+token   = "${SAP_CI_TOKEN}"      # 支持 ${VAR} 环境插值；写明文会启动告警
+role    = "write"                # admin | write | read
+systems = ["a4h", "prd"]         # 可选：允许的系统名白名单
+expires = "2027-01-01"           # 可选：过期日（yyyy-MM-dd，UTC）；过期即视同无效令牌
+```
+
+**身份解析优先级**：`SAP_API_KEY` 匹配 → 匿名 admin（name `api-key`，完全向后兼容）→ 令牌表精确匹配且未过期 → **未配置任何鉴权 + 回环请求** → 匿名 admin → 其余 `401`。`/api/version` 的 `capabilities.auth` 在「设了 `SAP_API_KEY` **或** 令牌表非空」时为 true。
+
+| 角色 | 能做什么 |
+|---|---|
+| `admin` | 全部（含配置面 setup / settings / admin / users） |
+| `write` | SAP 对象面写 + 执行面 + 调试写 + repos 写；**配置面拒绝** |
+| `read` | `GET` / `HEAD` + `/mcp` + 两个只读 POST（`delete-check` / `validate`）；其他 `POST` 拒绝 |
+
+- 配置面路径：`/api/setup*`、`/api/settings`、`/api/admin`、`/api/users*`——非 admin → `403 PERMISSION_DENIED`。
+- `systems` 白名单在 SAP 提取器里二次校验：令牌只许碰清单内的系统，越界 `403 TOKEN_SYSTEM_FORBIDDEN`（message 列出允许清单）。
+- **MCP 对所有已认证角色开放**——read 角色连上后，写工具在工具内部仍会被 read_only / policy 门拦下（工具级角色细化是 1.1 项）。
+- 管理（admin）：`GET /api/users`（token 打码 `前4位…(长度)`）· `POST /api/users {name, token, role, systems?, expires?}`（文件原子追加 + 热载，原值不再回传）· `DELETE /api/users/{name}`。错误：`400 TOKEN_NAME_INVALID` / `TOKEN_ROLE_INVALID` / `TOKEN_VALUE_REQUIRED`、`409 TOKEN_NAME_EXISTS`、`404 TOKEN_NOT_FOUND`、文件问题 `USERS_FILE_UNREADABLE` / `USERS_FILE_MALFORMED` / `USERS_FILE_UNWRITABLE`。
+- **Agent 侧纪律**：令牌原值只从环境变量来，不写进对话、不进代码；拿到 401/403 先对照上表想「这把令牌的角色 / 系统范围够不够」，再想别的。
+
+## 10. per-system 策略护栏（v1.0.0）
+
+部署方在 `sap_systems.toml` 里给单个系统加 `[systems.x.policy]`，**服务端共享层强制**——REST、MCP 工具、`abap/run`、repos 全部过门，不依赖调用方自律：
+
+```toml
+[systems.prd.policy]
+read_only          = true              # 正交于系统级 read_only（集中声明）
+allowed_packages   = ["Z*", "$*"]      # 写目标包白名单（closed list——设了就只许这些）
+denied_tables      = ["PA*", "USR02"]  # 表黑名单：table/read + osql 的 FROM/JOIN + abap/run 与写源码的文本扫描
+allowed_tables     = ["SFLIGHT*"]      # 表白名单：设了则不在名单内的一律拒（优先于黑名单）
+allowed_transports = ["A4HK*"]         # 传输号白名单：写端点的 transport 参数
+allow_free_sql     = true              # /api/table/osql 开关——默认 false！
+```
+
+- 违规 → `403 POLICY_DENIED`，message 末尾带 `[gate=<名>]`（`allowed_packages` / `denied_tables` / `allowed_tables` / `allowed_transports` / `allow_free_sql`）——照 gate 名改请求，别重试。
+- 通配 `*` / `?`，大小写不敏感（SAP 对象名惯例）。
+- `allowed_packages`：对象的包经 TADIR 解析（memo 10 分钟）；**解析不出包的写一律拒**（新建对象先确认包在名单里，`$TMP` 记得写 `"$*"`）。
+- `allowed_transports`：**不带 `transport` 的本地写不走此门**；带了就必须命中。CTS 对象增删同样过门。
+- `allow_free_sql`：⚠️ **默认 false**——只要设了 policy 块却没显式开它，`/api/table/osql` 就被拒（`[gate=allow_free_sql]`）。要用 osql 得部署方显式放开；没设 policy 块的系统不受影响。被拒时改走 `POST /api/table/read`（带 WHERE 预检）。
+- 文本扫描是 best-effort：动态 SQL（`(lv_sql)` 形态）不可见，是已知边界，别指望它兜底。
+
+## 11. 审计日志（v1.0.0）
+
+`SAP_AUDIT_FILE=/path/audit.jsonl` 开启——**全部 `/api` 调用**每调用一行 JSON：`{ts, method, path, query, system, status, duration_ms, ip, caller?, mcp_tool?, args?}`。`caller` 是令牌名（未鉴权本地模式缺省）；MCP 工具调用附 `mcp_tool` + `args`，键名含 pass / secret / token / authorization / cookie 的值打码 `[REDACTED]`，超长字符串截断。写失败只 stderr 警告一次、**永不中断调用**。
+
+- `SAP_AUDIT_EXCLUDE=/api/settings,/api/audit`：逗号分隔的路径**前缀**排除表（段级精确：`/api/audit` 排除 `/api/audit` 与 `/api/audit/x`，不误伤 `/api/auditory`）——把高频观察类噪音（配置台轮询、审计自读）排除，留真正的写与敏感读。进程环境变量，改后重启生效。
+- `GET /api/audit?limit=&tool=&path=&status=`：尾读最近 512 KB，**新→旧**；`limit` 默认 100、上限 1000；`tool` / `path` 子串过滤，`status` 精确。未开启 → `503 AUDIT_NOT_ENABLED`。
+- `/logs`：浏览器里的审计日志页（双语）。
+- 追加式写、按路径轮转安全（rename 后下次调用自动新建）。
+- **用法**：出了问题先 `GET /api/audit?path=/api/objects&status=403` 看谁在什么时候被什么门拦了——比猜快。
